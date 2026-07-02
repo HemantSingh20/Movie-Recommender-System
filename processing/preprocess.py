@@ -11,8 +11,26 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 # Object for porterStemmer
 ps = PorterStemmer()
-nltk.download('stopwords')
+# Check and download nltk stopwords automatically if missing
+try:
+    nltk.data.find('corpora/stopwords')
+except LookupError:
+    nltk.download('stopwords', quiet=True)
 import streamlit as st
+
+@st.cache_resource
+def load_pickle(file_path):
+    with open(file_path, 'rb') as f:
+        return pickle.load(f)
+
+@st.cache_resource
+def load_dataframe_from_pickle(file_path):
+    with open(file_path, 'rb') as f:
+        dict_data = pickle.load(f)
+    df = pd.DataFrame.from_dict(dict_data)
+    df.reset_index(drop=True, inplace=True)
+    return df
+
 
 
 def get_genres(obj):
@@ -47,8 +65,9 @@ def read_csv_to_df():
     credit_ = pd.read_csv(r'Files/tmdb_5000_credits.csv')
     movies = pd.read_csv(r'Files/tmdb_5000_movies.csv')
 
-    # Merging the dataframes
-    movies = movies.merge(credit_, on='title')
+    # Merging the dataframes by unique ID to prevent cross-product duplicate row issues
+    credit_clean = credit_.drop(columns=['title'])
+    movies = movies.merge(credit_clean, left_on='id', right_on='movie_id')
 
     movies2 = movies
     movies2.drop(['homepage', 'tagline'], axis=1, inplace=True)
@@ -128,36 +147,95 @@ def stemming_stopwords(li):
     return str_
 
 
-def fetch_posters(movie_id):
-    response = requests.get(
-        'https://api.themoviedb.org/3/movie/{}?api_key=6177b4297dff132d300422e0343471fb'.format(movie_id))
-    data = response.json()
+import os
+import scipy.sparse as sp
+
+def get_api_key():
+    # 1. Try Streamlit Secrets
     try:
-        str_ = "https://image.tmdb.org/t/p/w780/" + data['poster_path']
-    except:
-        str_ = "https://media.istockphoto.com/vectors/error-icon-vector-illustration-vector-id922024224?k=6&m" \
-               "=922024224&s=612x612&w=0&h=LXl8Ul7bria6auAXKIjlvb6hRHkAodTqyqBeA6K7R54="
+        if hasattr(st, "secrets") and "TMDB_API_KEY" in st.secrets:
+            return st.secrets["TMDB_API_KEY"]
+    except Exception:
+        pass
+    
+    # 2. Try OS environment variable
+    env_key = os.environ.get("TMDB_API_KEY")
+    if env_key:
+        return env_key
+        
+    # 3. Fallback Key
+    return "6177b4297dff132d300422e0343471fb"
 
-    return str_
+
+@st.cache_data
+def fetch_posters(movie_id):
+    # Lookup movie title for logging
+    movie_title = "Unknown Movie"
+    try:
+        df = load_dataframe_from_pickle(r'Files/movies2_dict.pkl')
+        row = df[df['movie_id'] == movie_id]
+        if not row.empty:
+            movie_title = row.iloc[0]['title']
+    except Exception:
+        pass
+
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'application/json'
+    }
+
+    try:
+        api_key = get_api_key()
+        response = requests.get(
+            'https://api.tmdb.org/3/movie/{}?api_key={}'.format(movie_id, api_key),
+            headers=headers,
+            timeout=5
+        )
+        if response.status_code == 200:
+            data = response.json()
+            if 'poster_path' in data and data['poster_path']:
+                return "https://image.tmdb.org/t/p/w780/" + data['poster_path']
+            else:
+                print(f"[API WARN] Movie '{movie_title}' (ID: {movie_id}) has no poster path on TMDB. Response: {response.text[:200]}")
+        else:
+            print(f"[API ERROR] Failed to fetch poster for '{movie_title}' (ID: {movie_id}). Status: {response.status_code}. Response: {response.text[:200]}")
+    except Exception as e:
+        print(f"[API ERROR] Exception fetching poster for '{movie_title}' (ID: {movie_id}): {type(e).__name__} - {e}")
+        
+    return "https://images.unsplash.com/photo-1440404653325-ab127d49abc1?q=80&w=500&auto=format&fit=crop"
 
 
-def recommend(new_df, movie, pickle_file_path):
-    with open(pickle_file_path, 'rb') as pickle_file:
-        similarity_tags = pickle.load(pickle_file)
+@st.cache_resource
+def load_sparse_matrix(file_path):
+    return sp.load_npz(file_path)
+
+
+def recommend(new_df, movie, npz_file_path):
+    # Load cached sparse CSR matrix representation
+    vec_matrix = load_sparse_matrix(npz_file_path)
 
     movie_idx = new_df[new_df['title'] == movie].index[0]
+    
+    # Extract query vector for selected movie
+    query_vector = vec_matrix[movie_idx]
+
+    # Calculate cosine similarity on-the-fly
+    # query_vector is shape (1, 5000) and vec_matrix is shape (4803, 5000)
+    similarity_scores = cosine_similarity(query_vector, vec_matrix)[0]
 
     # Getting the top 25 movies from the list which are most similar
-    movie_list = sorted(list(enumerate(similarity_tags[movie_idx])), reverse=True, key=lambda x: x[1])[1:26]
+    movie_list = sorted(list(enumerate(similarity_scores)), reverse=True, key=lambda x: x[1])[1:26]
 
     rec_movie_list = []
-    rec_poster_list = []
+    rec_movie_ids = []
+    rec_scores = []
 
     for i in movie_list:
         rec_movie_list.append(new_df.iloc[i[0]]['title'])
-        rec_poster_list.append(fetch_posters(new_df.iloc[i[0]]['movie_id']))
+        rec_movie_ids.append(new_df.iloc[i[0]]['movie_id'])
+        rec_scores.append(round(float(i[1]) * 100, 1))
 
-    return rec_movie_list, rec_poster_list
+    return rec_movie_list, rec_movie_ids, rec_scores
 
 
 def vectorise(new_df, col_name):
@@ -167,43 +245,49 @@ def vectorise(new_df, col_name):
     return sim_bt
 
 
+@st.cache_data
 def fetch_person_details(id_):
-    data = requests.get(
-        'https://api.themoviedb.org/3/person/{}?api_key=6177b4297dff132d300422e0343471fb'.format(id_)).json()
-
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'application/json'
+    }
     try:
-        url = 'https://image.tmdb.org/t/p/w220_and_h330_face' + data['profile_path']
-
-        if data['biography']:
-            biography = data['biography']
+        api_key = get_api_key()
+        response = requests.get(
+            'https://api.tmdb.org/3/person/{}?api_key={}'.format(id_, api_key),
+            headers=headers,
+            timeout=5
+        )
+        if response.status_code == 200:
+            data = response.json()
+            url = "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?q=80&w=200&auto=format&fit=crop"
+            if 'profile_path' in data and data['profile_path']:
+                url = 'https://image.tmdb.org/t/p/w220_and_h330_face' + data['profile_path']
+            biography = data.get('biography', '') or ''
+            return url, biography
         else:
-            biography = " "
+            print(f"[API ERROR] Failed to fetch details for person ID {id_}. Status: {response.status_code}. Response: {response.text[:200]}")
+    except Exception as e:
+        print(f"[API ERROR] Exception fetching details for person ID {id_}: {type(e).__name__} - {e}")
+        
+    return "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?q=80&w=200&auto=format&fit=crop", ""
 
-    except:
-        url = "https://media.istockphoto.com/vectors/error-icon-vector-illustration-vector-id922024224?k=6&m" \
-              "=922024224&s=612x612&w=0&h=LXl8Ul7bria6auAXKIjlvb6hRHkAodTqyqBeA6K7R54="
-        biography = ""
-
-    return url, biography
 
 
 def get_details(selected_movie_name):
+    if not selected_movie_name:
+        return None
+
     # Loading both the dataframes for fast reading
-    pickle_file_path = r'Files/movies_dict.pkl'
-    with open(pickle_file_path, 'rb') as pickle_file:
-        loaded_dict = pickle.load(pickle_file)
-
-    movies = pd.DataFrame.from_dict(loaded_dict)
-
-    pickle_file_path = r'Files/movies2_dict.pkl'
-    with open(pickle_file_path, 'rb') as pickle_file:
-        loaded_dict_2 = pickle.load(pickle_file)
-
-    movies2 = pd.DataFrame.from_dict(loaded_dict_2)
+    movies = load_dataframe_from_pickle(r'Files/movies_dict.pkl')
+    movies2 = load_dataframe_from_pickle(r'Files/movies2_dict.pkl')
 
     # Extracting series of data to be displayed
-    a = pd.DataFrame(movies2[movies2['title'] == selected_movie_name])
-    b = pd.DataFrame(movies[movies['title'] == selected_movie_name])
+    a = movies2[movies2['title'] == selected_movie_name]
+    b = movies[movies['title'] == selected_movie_name]
+
+    if a.empty or b.empty:
+        return None
 
     # Extracting necessary details
     budget = a.iloc[0, 2]
@@ -220,9 +304,9 @@ def get_details(selected_movie_name):
     genres = b.iloc[:, 3].iloc[0]
     this_poster = fetch_posters(movie_id)
     cast_per = b.iloc[:, 5].iloc[0]
-    a = ast.literal_eval(cast_per)
+    a_cast_per = ast.literal_eval(cast_per)
     cast_id = []
-    for i in a:
+    for i in a_cast_per:
         cast_id.append(i['id'])
     lang = []
     for i in available_lang:
@@ -233,3 +317,4 @@ def get_details(selected_movie_name):
             vote_count, movie_id, cast, director, lang, cast_id]
 
     return info
+

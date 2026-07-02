@@ -29,35 +29,21 @@ class Main():
         # Checking if preprocessed dataframe already exists or not
         if os.path.exists(pickle_file_path):
 
-            # Read the Pickle file and load the dictionary -- 3 times
-            # For the movies dataframe
-            pickle_file_path = r'Files/movies_dict.pkl'
-            with open(pickle_file_path, 'rb') as pickle_file:
-                loaded_dict = pickle.load(pickle_file)
-
-            self.movies = pd.DataFrame.from_dict(loaded_dict)
-
-            # Now, for the movies2 doing the same work
-            pickle_file_path = r'Files/movies2_dict.pkl'
-            with open(pickle_file_path, 'rb') as pickle_file:
-                loaded_dict_2 = pickle.load(pickle_file)
-
-            self.movies2 = pd.DataFrame.from_dict(loaded_dict_2)
-
-            # Now, For new_df
-            pickle_file_path = r'Files/new_df_dict.pkl'
-            with open(pickle_file_path, 'rb') as pickle_file:
-                loaded_dict = pickle.load(pickle_file)
-
-            self.new_df = pd.DataFrame.from_dict(loaded_dict)
+            # Read the Pickle file and load the dictionary -- 3 times using cached helper
+            self.movies = preprocess.load_dataframe_from_pickle(r'Files/movies_dict.pkl')
+            self.movies2 = preprocess.load_dataframe_from_pickle(r'Files/movies2_dict.pkl')
+            self.new_df = preprocess.load_dataframe_from_pickle(r'Files/new_df_dict.pkl')
 
         else:
             self.movies, self.new_df, self.movies2 = preprocess.read_csv_to_df()
+            self.movies.reset_index(drop=True, inplace=True)
+            self.new_df.reset_index(drop=True, inplace=True)
+            self.movies2.reset_index(drop=True, inplace=True)
 
             # Converting to pickle file (dumping file)
             # Convert the DataFrame to a dictionary
 
-            #  Now, doing for the movies dataframw
+            #  Now, doing for the movies dataframe
             movies_dict = self.movies.to_dict()
 
             pickle_file_path = r'Files/movies_dict.pkl'
@@ -87,16 +73,14 @@ class Main():
         return sim_bt
 
     def get_similarity(self, col_name):
-        pickle_file_path = fr'Files/similarity_tags_{col_name}.pkl'
-        if os.path.exists(pickle_file_path):
+        import scipy.sparse as sp
+        npz_file_path = fr'Files/vectorized_{col_name}.npz'
+        if os.path.exists(npz_file_path):
             pass
         else:
-            similarity_tags = self.vectorise(col_name)
-
-            # Converting to pickle file (dumping file)
-            # Save the dictionary to a Pickle file
-            with open(pickle_file_path, 'wb') as pickle_file:
-                pickle.dump(similarity_tags, pickle_file)
+            cv = CountVectorizer(max_features=5000, stop_words='english')
+            vec_sparse = cv.fit_transform(self.new_df[col_name])
+            sp.save_npz(npz_file_path, vec_sparse)
 
     def main_(self):
         # This is to make sure that resources are available.
